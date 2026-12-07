@@ -10,3 +10,5 @@ License summary:
 https://creativecommons.org/licenses/by-nc-nd/4.0/
 
 SPDX-License-Identifier: CC-BY-NC-ND-4.0
+
+License allows Doom clones but you must post any Doom code source.

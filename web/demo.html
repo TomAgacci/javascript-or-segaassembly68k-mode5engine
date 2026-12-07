@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mode 5 Genesis 3D Demo</title>
+<style>
+html,body{margin:0;height:100%;background:#08040d;color:#eee;font-family:ui-monospace,monospace;overflow:hidden}canvas{width:100%;height:100%;display:block;image-rendering:pixelated}.hud{position:fixed;left:12px;top:12px;padding:8px 10px;background:#000a;border:2px solid #6cf;font-size:12px;line-height:1.45}.tag{color:#fc8}
+</style></head><body><canvas id="c"></canvas><div class="hud"><b>MODE 5 / MEGA DRIVE CONCEPT</b><br><span id="r"></span><br><span class="tag">Arrows/WASD move · mouse look</span></div>
+<script>
+(()=>{'use strict';
+const out=document.querySelector('#c'),v=out.getContext('2d',{alpha:false}),r=document.querySelector('#r');
+const low=document.createElement('canvas'),g=low.getContext('2d',{alpha:false});low.width=320;low.height=224;
+const P=[0x8a8a,0xa4a5,0xc94a,0x95a2],keys={},cam={x:0,y:18,z:-30,yaw:0};let step=0,clock=0,last=performance.now();
+const seg=[];function line(a,b,col=8){seg.push([a,b,col])}function box(x,y,z,sx,sy,sz,col){let p=[[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]].map(q=>[x+q[0]*sx,y+q[1]*sy,z+q[2]*sz]),e=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];e.forEach(q=>line(p[q[0]],p[q[1]],col))}
+line([-25,0,20],[-25,0,260],3);line([25,0,20],[25,0,260],3);for(let z=40;z<250;z+=28){box(-48,15,z,5,15,5,5);box(48,15,z,5,15,5,5);box(-48,38,z,13,9,13,6);box(48,38,z,13,9,13,6)}
+box(0,8,90,18,8,18,11);box(0,18,90,5,12,5,13);box(0,14,55,28,3,7,9);box(-23,32,140,11,14,6,14);box(23,32,140,11,14,6,14);
+for(let i=0;i<8;i++){let x=-34+i*9;line([x,0,180],[x,40-(x*x)/38,180],7)}
+const pal=['#10081c','#241038','#342052','#245038','#348044','#6a5428','#42a858','#66cc88','#d8d8c0','#d08038','#884828','#3888c8','#58b8e8','#aaa','#e8d890','#fff'];
+function proj(p){let x=p[0]-cam.x,y=p[1]-cam.y,z=p[2]-cam.z,c=Math.cos(cam.yaw),s=Math.sin(cam.yaw),xx=x*c-z*s,zz=x*s+z*c;if(zz<8)return null;return[160+xx*150/zz,112-y*150/zz,zz]}
+function draw(dt){clock+=dt;if(clock>.075){clock-=.075;step=(step+1)&15}let sector=((cam.yaw/1.5708)|0)&3,bit=(P[sector]>>>(15-step))&1;
+g.fillStyle=pal[0];g.fillRect(0,0,320,224);g.fillStyle=pal[2];g.fillRect(0,0,320,112);g.fillStyle=pal[3];g.fillRect(0,112,320,112);
+let ordered=seg.map(s=>{let a=proj(s[0]),b=proj(s[1]);return[a,b,s[2],a&&b?(a[2]+b[2]):0]}).filter(q=>q[0]&&q[1]).sort((a,b)=>b[3]-a[3]);
+g.lineWidth=1;for(const q of ordered){g.strokeStyle=pal[Math.min(15,q[2]+bit)];g.beginPath();g.moveTo(q[0][0]|0,q[0][1]|0);g.lineTo(q[1][0]|0,q[1][1]|0);g.stroke()}
+g.fillStyle=bit?pal[15]:pal[12];g.fillRect(158,110,4,4);r.textContent=`320x224 · 68K pulse word ${P[sector].toString(16).padStart(4,'0')} · step ${step} · gate ${bit}`;
+v.imageSmoothingEnabled=false;v.drawImage(low,0,0,out.width,out.height)}
+function loop(t){let dt=Math.min(.05,(t-last)/1000);last=t;let sp=55*dt,fx=Math.sin(cam.yaw),fz=Math.cos(cam.yaw);if(keys.w||keys.arrowup){cam.x+=fx*sp;cam.z+=fz*sp}if(keys.s||keys.arrowdown){cam.x-=fx*sp;cam.z-=fz*sp}if(keys.a)cam.yaw-=dt*1.6;if(keys.d)cam.yaw+=dt*1.6;draw(dt);requestAnimationFrame(loop)}
+addEventListener('keydown',e=>keys[e.key.toLowerCase()]=1);addEventListener('keyup',e=>keys[e.key.toLowerCase()]=0);addEventListener('mousemove',e=>{if(document.pointerLockElement===out)cam.yaw+=e.movementX*.002});out.onclick=()=>out.requestPointerLock();addEventListener('resize',()=>{out.width=innerWidth;out.height=innerHeight});dispatchEvent(new Event('resize'));requestAnimationFrame(loop);
+})();
+</script></body></html>

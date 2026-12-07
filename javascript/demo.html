@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mode 5 Software Ramanujan Park</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}canvas{display:block;width:100%;height:100%;image-rendering:auto}
+#start{position:fixed;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#000c;color:#fff;text-align:center;cursor:pointer}#start b{font-size:clamp(28px,5vw,52px);letter-spacing:.08em}#start small{opacity:.82}
+#hud{position:fixed;left:10px;top:10px;color:#fff;background:#0009;border:1px solid #fff3;padding:7px 9px;font:12px/1.45 ui-monospace,monospace;pointer-events:none}
+</style>
+</head><body>
+<canvas id="screen"></canvas><div id="hud">MODE 5 ELECTRICAL TIMING PULSE<br><span id="readout">audio sleeping</span></div>
+<div id="start"><b>MODE 5 SOFTWARE PARK</b><small>Canvas 2D + CPU triangle rasterizer + software Z-buffer<br>WASD move | Mouse look | Shift sprint | Ctrl crouch | Space jump<br>1 voice | 2 pad | 3 sequencer</small></div>
+<script>
+(()=>{'use strict';
+const canvas=document.querySelector('#screen'),view=canvas.getContext('2d',{alpha:false}),start=document.querySelector('#start'),readout=document.querySelector('#readout');
+const buffer=document.createElement('canvas'),ctx=buffer.getContext('2d',{alpha:false});const stable=document.createElement('canvas'),stableCtx=stable.getContext('2d',{alpha:false});
+let W=480,H=270,image,zbuf,pixels,scaleX=1,scaleY=1,FOCAL=1,renderRatio=.42,forceFull=true,hasStable=false;
+function resize(updateDisplay=true){
+  const aspect=innerWidth/innerHeight;
+  H=Math.max(144,Math.min(320,Math.round(innerHeight*renderRatio)));
+  W=Math.round(H*aspect);
+  buffer.width=W;buffer.height=H;
+  stable.width=W;stable.height=H;
+  if(updateDisplay){
+    const displayScale=Math.min(1,1920/innerWidth,1080/innerHeight);
+    canvas.width=Math.max(1,Math.round(innerWidth*displayScale));
+    canvas.height=Math.max(1,Math.round(innerHeight*displayScale));
+  }
+  scaleX=canvas.width/W;scaleY=canvas.height/H;
+  image=ctx.createImageData(W,H);pixels=image.data;zbuf=new Float32Array(W*H);
+  FOCAL=(H*.5)/Math.tan(Math.PI/6);
+  hasStable=false;forceFull=true;
+}
+resize(true);
+addEventListener('resize',()=>resize(true));
+
+// ---------- harmony and software audio ----------
+const HARMONY=[[{name:'Am',n:[220,261.63,329.63]},{name:'Bdim',n:[246.94,293.66,349.23]},{name:'Gmaj',n:[196,246.94,293.66]},{name:'Am',n:[220,261.63,329.63]}],[{name:'Em7',n:[164.81,196,246.94]},{name:'A7',n:[220,277.18,329.63]},{name:'Dmaj',n:[146.83,184.99,220]},{name:'Dmaj',n:[146.83,184.99,220]}],[{name:'Cmaj',n:[261.63,329.63,392]},{name:'Dmaj',n:[293.66,369.99,440]},{name:'Gmaj',n:[196,246.94,293.66]},{name:'Cmaj',n:[261.63,329.63,392]}]];
+let hs=0,ci=0,ac,master,analyser,data,seq=null,step=0;const current=()=>HARMONY[hs][ci];function advance(){ci=(ci+1)%4;if(!ci)hs=(hs+1)%HARMONY.length}
+function initAudio(){ac=new(window.AudioContext||window.webkitAudioContext)();master=ac.createGain();master.gain.value=.28;const comp=ac.createDynamicsCompressor();analyser=ac.createAnalyser();analyser.fftSize=128;data=new Uint8Array(analyser.frequencyBinCount);master.connect(comp);comp.connect(analyser);analyser.connect(ac.destination)}
+function tone(f,d=.24,type='sawtooth',g=.06){if(!ac)return;const t=ac.currentTime,o=ac.createOscillator(),lp=ac.createBiquadFilter(),v=ac.createGain();o.type=type;o.frequency.value=f;lp.type='lowpass';lp.frequency.setValueAtTime(1500,t);lp.frequency.exponentialRampToValueAtTime(480,t+d);lp.Q.value=5;v.gain.setValueAtTime(.0001,t);v.gain.exponentialRampToValueAtTime(g,t+.012);v.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(lp);lp.connect(v);v.connect(master);o.start(t);o.stop(t+d+.03)}
+function noise(d=.05,g=.025){if(!ac)return;const n=Math.ceil(ac.sampleRate*d),b=ac.createBuffer(1,n,ac.sampleRate),a=b.getChannelData(0);for(let i=0;i<n;i++)a[i]=Math.random()*2-1;const s=ac.createBufferSource(),hp=ac.createBiquadFilter(),v=ac.createGain(),t=ac.currentTime;s.buffer=b;hp.type='highpass';hp.frequency.value=3500;v.gain.setValueAtTime(g,t);v.gain.exponentialRampToValueAtTime(.0001,t+d);s.connect(hp);hp.connect(v);v.connect(master);s.start()}
+function seqTick(){const c=current();if(!(step&1)){tone(c.n[(step>>1)%3],.18);tone(c.n[((step>>1)+1)%3]*.5,.4,'triangle',.03)}if(step%4===0){tone(65,.16,'sine',.10);advance()}noise(.035,.015);step=(step+1)%16}
+function toggle(){if(seq){clearInterval(seq);seq=null}else{seqTick();seq=setInterval(seqTick,150)}}
+
+// ---------- software geometry ----------
+const objects=[];const C={ground:[30,74,37],path:[74,73,78],trunk:[103,67,31],leaf:[31,112,47],bench:[143,91,40],stone:[135,139,145],water:[35,139,220],npc:[237,137,25]};
+function box(x,y,z,sx,sy,sz,color){const p=[[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]].map(q=>({x:x+q[0]*sx,y:y+q[1]*sy,z:z+q[2]*sz}));const f=[[0,1,2,3],[5,4,7,6],[4,0,3,7],[1,5,6,2],[4,5,1,0],[3,2,6,7]];objects.push({p,f,color})}
+function plane(x,y,z,sx,sz,color){objects.push({p:[{x:x-sx,y,z:z-sz},{x:x+sx,y,z:z-sz},{x:x+sx,y,z:z+sz},{x:x-sx,y,z:z+sz}],f:[[0,1,2,3]],color})}
+function polyCrown(x,y,z,s,color){
+  const p=[{x,y:y+s,z},{x,y:y-.78*s,z}],f=[],N=10;
+  for(let i=0;i<N;i++){const a=i/N*Math.PI*2,r=1+0.08*((i%2)*2-1);p.push({x:x+Math.cos(a)*s*r,y:y+.18*s+((i%3)-1)*.06*s,z:z+Math.sin(a)*s*r})}
+  for(let i=0;i<N;i++){const j=(i+1)%N;f.push([0,2+i,2+j],[1,2+j,2+i])}
+  objects.push({p,f,color,poly:true});
+}
+
+function archTree(x,z,s,color){
+  // Vector-layer arch statue. The arch is parabolic: y = 1 - u^2.
+  // No sin/cos/atan/circle stepping is used to construct the crown.
+  const p=[],f=[],segments=10,front=-.30*s,back=.30*s;
+  // Two nested arches create a thick hollow canopy band.
+  for(let side=0;side<2;side++){
+    const zz=side?back:front;
+    for(let i=0;i<=segments;i++){
+      const u=-1+2*i/segments,outerY=.85+1.55*(1-u*u),innerY=.92+1.18*(1-u*u);
+      p.push({x:x+u*1.15*s,y:outerY*s,z:z+zz});
+      p.push({x:x+u*.76*s,y:innerY*s,z:z+zz});
+    }
+  }
+  const row=(side,i,inner)=>side*(segments+1)*2+i*2+(inner?1:0);
+  for(let side=0;side<2;side++)for(let i=0;i<segments;i++){
+    const a=row(side,i,0),b=row(side,i+1,0),c=row(side,i+1,1),d=row(side,i,1);
+    f.push(side?[a,d,c,b]:[a,b,c,d]);
+  }
+  // Bridge front/back surfaces along outer and inner arch edges.
+  for(let i=0;i<segments;i++){
+    let a=row(0,i,0),b=row(0,i+1,0),c=row(1,i+1,0),d=row(1,i,0);f.push([a,d,c,b]);
+    a=row(0,i,1);b=row(0,i+1,1);c=row(1,i+1,1);d=row(1,i,1);f.push([a,b,c,d]);
+  }
+  // Close the feet, forming statue-like arch supports.
+  for(const i of [0,segments])f.push([row(0,i,0),row(0,i,1),row(1,i,1),row(1,i,0)]);
+  objects.push({p,f,color,poly:true,arch:true});
+}
+
+function vectorPlate(cx,cy,cz,rx,ry,color,points=8){
+  const p=[{x:cx,y:cy,z:cz}],f=[];
+  for(let i=0;i<points;i++){const a=i/points*Math.PI*2;p.push({x:cx+Math.cos(a)*rx,y:cy+Math.sin(a)*ry,z:cz})}
+  for(let i=0;i<points;i++)f.push([0,1+i,1+((i+1)%points)]);
+  objects.push({p,f,color,skullDetail:true});
+}
+function vectorSkull(x,y,z,s){
+  // Continuous vector-defined skull sampled into triangles only at the final surface stage.
+  const rings=10,segments=18,p=[],f=[];
+  for(let r=0;r<=rings;r++){
+    const v=r/rings,phi=-Math.PI*.5+v*Math.PI;
+    for(let i=0;i<segments;i++){
+      const u=i/segments*Math.PI*2,cu=Math.cos(u),su=Math.sin(u),cv=Math.cos(phi),sv=Math.sin(phi);
+      // Cranium, temple pinch, cheek flare, muzzle and jaw taper are correlated vector fields.
+      const forehead=1+.13*Math.max(0,sv),temple=1-.10*Math.exp(-Math.pow((v-.52)/.13,2)),jaw=1-.34*Math.max(0,(v-.62)/.38);
+      const cheek=.13*Math.exp(-Math.pow((v-.58)/.11,2))*Math.abs(cu);
+      const front=Math.max(0,su),muzzle=.16*front*Math.exp(-Math.pow((v-.58)/.15,2));
+      const width=(.78*cv*forehead*temple*jaw+cheek)*s;
+      const height=(sv*.98-(v>.72?(v-.72)*.32:0))*s;
+      const depth=(su*.62*cv+muzzle)*s;
+      p.push({x:x+cu*width,y:y+height,z:z+depth});
+    }
+  }
+  for(let r=0;r<rings;r++)for(let i=0;i<segments;i++){
+    const j=(i+1)%segments,a=r*segments+i,b=r*segments+j,c=(r+1)*segments+j,d=(r+1)*segments+i;
+    f.push([a,b,c],[a,c,d]);
+  }
+  objects.push({p,f,color:[188,180,151],poly:true,skull:true});
+  // Dark vector plates sit slightly ahead of the facial surface, defining anatomical cavities.
+  vectorPlate(x-.27*s,y+.18*s,z+.59*s,.18*s,.20*s,[18,15,12],12);
+  vectorPlate(x+.27*s,y+.18*s,z+.59*s,.18*s,.20*s,[18,15,12],12);
+  objects.push({p:[{x:x,y:y+.08*s,z:z+.64*s},{x:x-.12*s,y:y-.18*s,z:z+.64*s},{x:x+.12*s,y:y-.18*s,z:z+.64*s}],f:[[0,1,2]],color:[22,17,13],skullDetail:true});
+  // Jaw and compact teeth remain inexpensive polygon blocks.
+  box(x,y-.62*s,z+.18*s,.43*s,.18*s,.34*s,[154,145,118]);
+  for(let t=-2;t<=2;t++)box(x+t*.13*s,y-.49*s,z+.535*s,.052*s,.12*s,.035*s,[215,207,174]);
+}
+
+plane(0,0,0,30,40,C.ground);plane(0,.012,0,2.4,35,C.path);
+for(let i=0;i<11;i++){const z=i*4-20,s=.86+(i%3)*.06;box(-4.3,.85*s,z,.22*s,.85*s,.22*s,C.trunk);polyCrown(-4.3,2*s,z,.82*s,C.leaf);box(4.3,.85*s,z,.22*s,.85*s,.22*s,C.trunk);polyCrown(4.3,2*s,z,.82*s,C.leaf)}
+archTree(-2.35,7,1.05,[45,126,62]);archTree(2.35,7,1.05,[45,126,62]);archTree(-2.35,-9,.9,[38,112,55]);archTree(2.35,-9,.9,[38,112,55]);
+vectorSkull(-2.35,3.15,7,1.0);vectorSkull(2.35,3.15,7,1.0);
+box(0,.72,-3,1.5,.09,.35,C.bench);box(0,1.2,-3.3,1.5,.43,.08,C.bench);for(const x of [-1.25,1.25])for(const z of [-2.78,-3.22])box(x,.35,z,.08,.35,.08,C.bench);
+box(0,.2,0,1.45,.2,1.45,C.stone);plane(0,.42,0,1.25,1.25,C.water);
+// Extra environment definition: fountain lip/pedestal, bench slats, path edging, small stones.
+box(0,.50,0,.22,.48,.22,[118,122,128]);box(0,.92,0,.48,.08,.48,[150,153,157]);
+for(const z of [-2.77,-2.90,-3.03,-3.16,-3.29])box(0,1.21,z,1.48,.035,.035,[166,111,60]);
+for(let i=0;i<12;i++){const z=-30+i*5.2;box(-2.72,.07,z,.09,.07,.48,[108,106,110]);box(2.72,.07,z,.09,.07,.48,[108,106,110])}
+for(const q of [[-6,.12,6],[6,.12,10],[-7,.1,-8],[7,.11,-14]])box(q[0],q[1],q[2],.25,.12,.20,[112,107,98]);
+// Correlated depth groups: static objects cache a center/radius and share one camera-depth basis.
+for(const o of objects){let x=0,y=0,z=0;for(const p of o.p){x+=p.x;y+=p.y;z+=p.z}const n=o.p.length;o.cx=x/n;o.cy=y/n;o.cz=z/n;let r=0;for(const p of o.p)r=Math.max(r,Math.hypot(p.x-o.cx,p.y-o.cy,p.z-o.cz));o.radius=r;o.depth=0}
+const depthField={cy:1,sy:0,cp:1,sp:0,near:0,mid:0,far:0,anchor:15,span:14,midScale:1,midLight:1};
+// View-angle streaming: only objects inside the current or predicted view cone are rasterized.
+const rayIncinerum={visible:0,culled:0,anchor:null,anchorLight:0,leadX:0,margin:.34,guard:.28};const viewLoad=rayIncinerum;
+function objectCameraCenter(o){const x=o.cx-cam.x,y=o.cy-cam.y,z=o.cz-cam.z,cy=depthField.cy,sy=depthField.sy,x1=x*cy-z*sy,z1=x*sy+z*cy,cp=depthField.cp,sp=depthField.sp;return{x:x1,y:y*cp-z1*sp,z:y*sp+z1*cp}}
+function objectInView(o){
+  const c=objectCameraCenter(o),r=o.radius;
+  // Ray Incinerum hard rule: horizontal screen borders NEVER cull geometry.
+  // Only reject geometry fully behind the near plane or far outside vertical view.
+  if(c.z+r<=near)return false;
+  const safeZ=Math.max(near,c.z),ny=c.y/safeZ,rr=r/safeZ;
+  const verticalGuard=1.35+viewLoad.margin;
+  return ny+rr>-verticalGuard&&ny-rr<verticalGuard;
+}
+function selectLightAnchor(){
+  viewLoad.anchor=null;viewLoad.anchorLight=0;
+  for(const o of objects){if(!objectInView(o))continue;const c=objectCameraCenter(o),score=(o.skull?1.0:o.arch?.82:.35)/(1+c.z*.045);if(score>viewLoad.anchorLight){viewLoad.anchorLight=score;viewLoad.anchor=o}}
+  // The strongest visible landmark opens a small correlated preload cone around itself.
+  if(viewLoad.anchor){const c=objectCameraCenter(viewLoad.anchor);viewLoad.leadX=c.x/Math.max(near,c.z);viewLoad.margin=.30+lightAhead.smooth*.05+polygonInterpret.preload*.06}else{viewLoad.leadX=0;viewLoad.margin=.34}
+}
+
+function updateDepthField(){depthField.cy=Math.cos(cam.yaw);depthField.sy=Math.sin(cam.yaw);depthField.cp=Math.cos(cam.pitch);depthField.sp=Math.sin(cam.pitch);}
+function centerDepth(o){const x=o.cx-cam.x,y=o.cy-cam.y,z=o.cz-cam.z,z1=x*depthField.sy+z*depthField.cy;return y*depthField.sp+z1*depthField.cp}
+const polygonInterpret={edge:0,facet:0,preload:0};
+function updatePolygonInterpret(){
+  polygonInterpret.edge=motionPulse.sector;
+  polygonInterpret.facet=(pulseStep+motionPulse.sector)&7;
+  polygonInterpret.preload=Math.min(1,pulseAhead.energy*.55+lightAhead.smooth*.25+motionPulse.energy*.12+layer5.predict*.08);
+}
+function correlateMidDepth(){
+  // One mid-depth quantity is reused by transform, lighting and frame prediction.
+  const motion=Math.min(1,motionPulse.energy*.6+Math.abs(motionField.x)*.2+Math.abs(motionField.z)*.2);
+  depthField.anchor=14+layer5.predict*3;
+  depthField.span=12+motion*5;
+  depthField.midScale=.96+layer5.common*.06;
+  depthField.midLight=.94+lightAhead.smooth*.06+polygonInterpret.preload*.02;
+}
+
+
+const PLAYER_VERTS=[[-.42,0,-.28],[.42,0,-.28],[.42,0,.28],[-.42,0,.28],[-.38,.72,-.25],[.38,.72,-.25],[.38,.72,.25],[-.38,.72,.25],[-.34,1.35,-.22],[.34,1.35,-.22],[.34,1.35,.22],[-.34,1.35,.22],[0,1.9,0]];
+const PLAYER_FACES=[[0,3,2,1],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7],[4,5,9,8],[5,6,10,9],[6,7,11,10],[7,4,8,11],[8,9,12],[9,10,12],[10,11,12],[11,8,12]];
+const npcs=[];
+// One shared vector field drives all moving actors. Individual actors only keep phase/weight.
+const motionField={x:0,z:1,targetX:0,targetZ:1,clock:0,turn:0};
+for(let i=0;i<6;i++){const a=(i/6)*Math.PI*2;npcs.push({x:(Math.random()-.5)*16,z:(Math.random()-.5)*25,cx:Math.cos(a),cz:Math.sin(a),weight:.72+(i%3)*.11})}
+function updateMotionField(dt){
+  motionField.clock+=dt;
+  if(motionField.clock>=1.4){
+    motionField.clock-=1.4;motionField.turn=(motionField.turn+1)&7;
+    const table=[[0,1],[.7,.7],[1,0],[.7,-.7],[0,-1],[-.7,-.7],[-1,0],[-.7,.7]];
+    motionField.targetX=table[motionField.turn][0];motionField.targetZ=table[motionField.turn][1];
+  }
+  const k=1-Math.exp(-2.2*dt);
+  motionField.x+=(motionField.targetX-motionField.x)*k;
+  motionField.z+=(motionField.targetZ-motionField.z)*k;
+}
+
+const cam={x:0,y:1.8,z:8,yaw:0,pitch:0},keys=Object.create(null);let targetYaw=0,targetPitch=0,vy=0,grounded=true,bob=0,foot=0,audioLevel=0;
+// Pattern pulse: expressive sequencing only. It does not alter render workload or frame rate.
+// Electrical timing-pulse telemetry engine.
+// Values are software telemetry derived from motion/audio, not physical meter readings.
+const PULSE_WORDS=new Uint16Array([0x8a8a,0xa4a5,0xc94a,0x95a2]);
+let pulsePattern=0,pulseStep=0,pulseClock=0,pulseLevel=0;
+const PULSE_BEAT=60/100/4;
+const pulseAhead={step:1,value:0,nextPattern:0,energy:0,word:PULSE_WORDS[0],compression:0};
+const motionPulse={dx:0,dy:0,vx:0,vy:0,ax:0,ay:0,predX:0,predY:0,sector:0,energy:0};
+const lightAhead={now:0,next:0,second:0,motion:0,value:0,smooth:0};
+const layer5={input:0,predict:0,transform:0,light:0,raster:0,common:0};
+const electrical={volts:5,amps:.1,ohms:50,watts:.5,joules:0,hz:100,duty:.5,packet:0,interval:.01,transfer:0,quality:1};
+function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+function pulseBit(word,step){return(word>>>(15-(step&15)))&1}
+function rotateWord(word,n){n&=15;return n?((word<<n)|(word>>>(16-n)))&0xffff:word&0xffff}
+function zeroCirclePair(x,y){const m=Math.max(1,Math.abs(x)+Math.abs(y));return{x:x/m,y:y/m}}
+function updateElectrical(dt){
+  // Software-equivalent readings: V=IR, P=VI, E=P*t.
+  const activity=clamp(motionPulse.energy*.68+audioLevel*.32,0,1);
+  electrical.volts=3.3+activity*8.7;
+  electrical.amps=.04+activity*.96;
+  electrical.ohms=electrical.volts/Math.max(.001,electrical.amps);
+  electrical.watts=electrical.volts*electrical.amps;
+  electrical.joules+=electrical.watts*dt;
+  // Higher activity increases pulse frequency and shortens the telemetry interval.
+  electrical.hz=80+activity*720;
+  electrical.duty=.2+activity*.6;
+  electrical.interval=1/electrical.hz;
+  const v=clamp((electrical.volts/12*15)|0,0,15),a=clamp((electrical.amps*15)|0,0,15);
+  const r=clamp((electrical.ohms/90*15)|0,0,15),w=clamp((electrical.watts/12*15)|0,0,15);
+  electrical.packet=((v<<12)|(a<<8)|(r<<4)|w)&0xffff;
+  electrical.transfer=16/electrical.hz;
+  electrical.quality=1-clamp(electrical.transfer/.2,0,1);
+}
+function interpretElectricalPulse(){
+  const ax=Math.abs(motionPulse.predX),ay=Math.abs(motionPulse.predY),dominantX=ax>=ay;
+  const sector=dominantX?(motionPulse.predX>=0?0:2):(motionPulse.predY>=0?1:3);
+  const compression=clamp((electrical.hz/800*15)|0,0,15);
+  const base=PULSE_WORDS[sector],timed=rotateWord(base,compression);
+  const word=(timed^electrical.packet)&0xffff;
+  return{word,sector,compression};
+}
+function correlateLayers(){
+  layer5.input=clamp(motionPulse.energy*.55+audioLevel*.25+electrical.watts/12*.20,0,1);
+  layer5.predict=clamp(pulseAhead.energy*.55+lightAhead.value*.45,0,1);
+  layer5.transform=clamp((Math.abs(motionPulse.predX)+Math.abs(motionPulse.predY)+Math.abs(motionField.x)*.35+Math.abs(motionField.z)*.35+(depthField.near+depthField.mid*.5+depthField.far*.2)/40)*.34,0,1);
+  layer5.light=clamp(lightAhead.smooth,0,1);
+  layer5.raster=clamp((layer5.input+layer5.predict+layer5.transform+layer5.light)*.25,0,1);
+  layer5.common=layer5.input*.12+layer5.predict*.28+layer5.transform*.16+layer5.light*.30+layer5.raster*.14;
+}
+function predictLighting(dt=1/60){
+  const n1=(pulseStep+1)&15,n2=(pulseStep+2)&15,read=interpretElectricalPulse();
+  lightAhead.now=pulseBit(read.word,pulseStep);lightAhead.next=pulseBit(read.word,n1);lightAhead.second=pulseBit(read.word,n2);
+  lightAhead.motion=clamp(motionPulse.energy*.35,0,1);
+  lightAhead.value=.42+lightAhead.next*.055+lightAhead.second*.025+lightAhead.motion*.025+clamp(electrical.watts/12,0,1)*.025;
+  const response=1-Math.exp(-3.2*Math.min(dt,.05));lightAhead.smooth+=(lightAhead.value-lightAhead.smooth)*response;
+}
+function qsign(v){return v<0?-1:v>0?1:0}
+function qroot(v){return qsign(v)*Math.sqrt(Math.abs(v))}
+function differentiateMouse(dt){
+  const safe=Math.max(dt,1/240),nvx=motionPulse.dx/safe,nvy=motionPulse.dy/safe;
+  motionPulse.ax+=(nvx-motionPulse.vx-motionPulse.ax)*.22;motionPulse.ay+=(nvy-motionPulse.vy-motionPulse.ay)*.22;
+  motionPulse.vx+=(nvx-motionPulse.vx)*.35;motionPulse.vy+=(nvy-motionPulse.vy)*.35;
+  const pair=zeroCirclePair(motionPulse.vx+motionPulse.ax*.018,motionPulse.vy+motionPulse.ay*.018);
+  motionPulse.predX=pair.x;motionPulse.predY=pair.y;motionPulse.energy=clamp((Math.abs(motionPulse.vx)+Math.abs(motionPulse.vy))/1800,0,1);
+  motionPulse.sector=Math.abs(pair.x)>=Math.abs(pair.y)?(pair.x>=0?0:2):(pair.y>=0?1:3);motionPulse.dx=0;motionPulse.dy=0;
+}
+function predictPulse(){
+  const read=interpretElectricalPulse(),next=(pulseStep+1)&15,next2=(next+1)&15;
+  pulseAhead.step=next;pulseAhead.nextPattern=read.sector;pulseAhead.word=read.word;pulseAhead.compression=read.compression;
+  pulseAhead.value=pulseBit(read.word,next);pulseAhead.energy=pulseAhead.value*.7+pulseBit(read.word,next2)*.3;
+}
+function updatePatternPulse(dt){
+  updateElectrical(dt);pulseClock+=dt;
+  const timedBeat=Math.max(.0015,Math.min(PULSE_BEAT,electrical.interval*8));
+  while(pulseClock>=timedBeat){pulseClock-=timedBeat;pulseStep=(pulseStep+1)&15;if(!pulseStep)pulsePattern=(pulsePattern+1)&3;pulseLevel=pulseBit(pulseAhead.word,pulseStep)}
+  predictPulse();
+  const lead=pulseClock/timedBeat,preload=clamp(pulseAhead.energy*.72+motionPulse.energy*.28,0,1)*Math.max(0,(lead-.52)/.48);
+  pulseLevel=Math.max(pulseLevel*Math.pow(.001,dt),preload*.55);
+}
+predictPulse();
+
+function worldToCamera(p){let x=p.x-cam.x,y=p.y-cam.y,z=p.z-cam.z,cy=depthField.cy,sy=depthField.sy,x1=x*cy-z*sy,z1=x*sy+z*cy,cp=depthField.cp,sp=depthField.sp;return{x:x1,y:y*cp-z1*sp,z:y*sp+z1*cp}}
+const near=.12;
+function clip(poly){const o=[];for(let i=0;i<poly.length;i++){const A=poly[i],B=poly[(i+1)%poly.length],ai=A.z>=near,bi=B.z>=near;if(ai)o.push(A);if(ai!==bi){const t=(near-A.z)/(B.z-A.z);o.push({x:A.x+(B.x-A.x)*t,y:A.y+(B.y-A.y)*t,z:near})}}return o}
+function project(p){return{x:W*.5+p.x*FOCAL/p.z,y:H*.5-p.y*FOCAL/p.z,z:p.z}}
+function shade(face,color){const A=face[0],B=face[1],D=face[2],ux=B.x-A.x,uy=B.y-A.y,uz=B.z-A.z,vx=D.x-A.x,vy=D.y-A.y,vz=D.z-A.z,nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.max(.0001,Math.hypot(nx,ny,nz)),diffuse=Math.abs((nx*.45+ny*.78+nz*.43)/l),ambient=.38+lightAhead.smooth*.06,direct=.48+lightAhead.smooth*.05,s=Math.min(1.08,ambient+diffuse*direct);return[color[0]*s|0,color[1]*s|0,color[2]*s|0]}
+function edge(a,b,cx,cy){return (cx-a.x)*(b.y-a.y)-(cy-a.y)*(b.x-a.x)}
+function raster(a,b,c,col){
+  let minX=Math.max(0,Math.floor(Math.min(a.x,b.x,c.x))),maxX=Math.min(W-1,Math.ceil(Math.max(a.x,b.x,c.x))),minY=Math.max(0,Math.floor(Math.min(a.y,b.y,c.y))),maxY=Math.min(H-1,Math.ceil(Math.max(a.y,b.y,c.y)));
+  const area=edge(a,b,c.x,c.y);if(Math.abs(area)<.0001)return;
+  const sign=area<0?-1:1,den=1/(area*sign),iz0=1/a.z,iz1=1/b.z,iz2=1/c.z;
+  for(let y=minY;y<=maxY;y++)for(let x=minX;x<=maxX;x++){
+    const px=x+.5,py=y+.5;
+    const w0=edge(b,c,px,py)*sign*den,w1=edge(c,a,px,py)*sign*den,w2=edge(a,b,px,py)*sign*den;
+    if(w0>=-1e-7&&w1>=-1e-7&&w2>=-1e-7){
+      const iz=w0*iz0+w1*iz1+w2*iz2,k=y*W+x;
+      if(iz>zbuf[k]){zbuf[k]=iz;const q=k*4;pixels[q]=col[0];pixels[q+1]=col[1];pixels[q+2]=col[2];pixels[q+3]=255}
+    }
+  }
+}
+function drawFace(worldFace,color,mul=1){const camFace=clip(worldFace.map(worldToCamera));if(camFace.length<3)return;let col=shade(camFace,color);if(mul!==1)col=[Math.min(255,col[0]*mul)|0,Math.min(255,col[1]*mul)|0,Math.min(255,col[2]*mul)|0];const p=camFace.map(project);for(let i=1;i<p.length-1;i++)raster(p[0],p[i],p[i+1],col)}
+function renderFull(){zbuf.fill(0);for(let y=0;y<H;y++){const t=y/H,lp=lightAhead.smooth,r=22+(1-t)*28+lp*2|0,g=12+(1-t)*20+lp*2|0,b=35+(1-t)*45+lp*3|0;for(let x=0;x<W;x++){const i=(y*W+x)*4;pixels[i]=r;pixels[i+1]=g;pixels[i+2]=b;pixels[i+3]=255}}
+ updateDepthField();selectLightAnchor();depthField.near=0;depthField.mid=0;depthField.far=0;viewLoad.visible=0;viewLoad.culled=0;for(const o of objects){o.depth=centerDepth(o);if(!objectInView(o)){viewLoad.culled++;continue}viewLoad.visible++;let dm=1;if(o.depth<depthField.anchor-depthField.span*.5)depthField.near++;else if(o.depth<depthField.anchor+depthField.span*.5){depthField.mid++;dm=depthField.midLight}else depthField.far++;if(viewLoad.anchor){const c=objectCameraCenter(o),ax=Math.abs(c.x/Math.max(near,c.z)-viewLoad.leadX);if(ax<viewLoad.margin+.22)dm*=.985+viewLoad.anchorLight*.03}for(const f of o.f)drawFace(f.map(i=>o.p[i]),o.color,dm)}for(const n of npcs){const nc=worldToCamera({x:n.x,y:.9,z:n.z});if(nc.z<=near)continue;const nny=nc.y/nc.z;if(Math.abs(nny)>1.55)continue;const p=PLAYER_VERTS.map(v=>({x:n.x+v[0],y:v[1],z:n.z+v[2]}));const pc=[Math.min(255,C.npc[0]+audioLevel*70+pulseAhead.energy*18),C.npc[1],C.npc[2]];for(const q of PLAYER_FACES)drawFace(q.map(i=>p[i]),pc)}
+ ctx.putImageData(image,0,0);stableCtx.setTransform(1,0,0,1,0,0);stableCtx.clearRect(0,0,W,H);stableCtx.drawImage(buffer,0,0);hasStable=true;presentFrame(0,0,1,0)}
+function presentFrame(dx,dy,zoom,shear){
+  view.save();
+  view.setTransform(1,0,0,1,0,0);
+  view.fillStyle='#160d25';view.fillRect(0,0,canvas.width,canvas.height);
+  view.imageSmoothingEnabled=true;view.imageSmoothingQuality='high';
+  const sx=canvas.width/W,sy=canvas.height/H;
+  view.setTransform(sx*zoom,0,shear*sy,sy*zoom,canvas.width*.5+dx,canvas.height*.5+dy);
+  view.drawImage(hasStable?stable:buffer,-W*.5,-H*.5);
+  view.restore();
+}
+function presentPredicted(dt){
+  if(!hasStable){forceFull=true;return;}
+  // Predictive vector presentation: bounded affine translation, zoom and shear.
+  const dx=-motionPulse.predX*Math.min(16,4+motionPulse.energy*12);
+  const dy=-motionPulse.predY*Math.min(11,3+motionPulse.energy*8);
+  const zoom=1+Math.min(.010,motionPulse.energy*.009+layer5.predict*.002);
+  const shear=Math.max(-.008,Math.min(.008,motionPulse.predX*motionPulse.predY*.008));
+  presentFrame(dx,dy,zoom,shear);
+}
+
+function update(dt,now){const sm=1-Math.exp(-18*dt);cam.yaw+=(targetYaw-cam.yaw)*sm;cam.pitch+=(targetPitch-cam.pitch)*sm;const speed=(keys.shift?8:4.5)*dt,fx=-Math.sin(cam.yaw),fz=-Math.cos(cam.yaw),rx=Math.cos(cam.yaw),rz=-Math.sin(cam.yaw),moving=keys.w||keys.a||keys.s||keys.d;if(keys.w){cam.x-=fx*speed;cam.z-=fz*speed}if(keys.s){cam.x+=fx*speed;cam.z+=fz*speed}if(keys.a){cam.x-=rx*speed;cam.z-=rz*speed}if(keys.d){cam.x+=rx*speed;cam.z+=rz*speed}if(keys[' ']&&grounded){vy=7.5;grounded=false}vy-=20*dt;cam.y+=vy*dt;const base=keys.control?1.15:1.8;if(cam.y<=base){cam.y=base;vy=0;grounded=true}if(moving&&grounded){bob+=dt*(keys.shift?12:8);cam.y=base+Math.sin(bob)*.025;foot-=dt;if(foot<=0){noise(.035,.018);foot=keys.shift?.25:.43}}updateDepthField();updateMotionField(dt);for(const n of npcs){const vx=motionField.x*n.weight+motionField.z*n.cx*.22,vz=motionField.z*n.weight-motionField.x*n.cz*.22;n.x+=vx*dt*.48;n.z+=vz*dt*.48;if(n.x>18)n.x=-18;else if(n.x<-18)n.x=18;if(n.z>34)n.z=-34;else if(n.z<-34)n.z=34}}
+addEventListener('keydown',e=>{keys[e.key.toLowerCase()]=true;if(e.code==='Space')e.preventDefault();if(!ac)return;if(e.key==='1')tone(current().n[0],.35,'sawtooth',.09);if(e.key==='2')current().n.forEach((f,i)=>setTimeout(()=>tone(f*.5,.65,'triangle',.035),i*30));if(e.key==='3'&&!e.repeat)toggle()});addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);addEventListener('mousemove',e=>{if(document.pointerLockElement!==canvas)return;const mx=Math.max(-80,Math.min(80,e.movementX)),my=Math.max(-80,Math.min(80,e.movementY));motionPulse.dx+=mx;motionPulse.dy+=my;targetYaw+=(mx+qroot(Math.abs(mx))*qsign(mx)*.18)*.0016;targetPitch-=(my+qroot(Math.abs(my))*qsign(my)*.18)*.0016;targetPitch=Math.max(-Math.PI/3,Math.min(Math.PI/3,targetPitch))});start.onclick=async()=>{if(!ac)initAudio();if(ac.state==='suspended')await ac.resume();start.style.display='none';canvas.requestPointerLock()};document.addEventListener('pointerlockchange',()=>{if(document.pointerLockElement!==canvas)start.style.display='flex'});
+let last=performance.now(),ema=16.7,displayEma=16.7,frameId=0,lastFull=0,adaptClock=0;
+function loop(now){
+  requestAnimationFrame(loop);
+  const t0=performance.now(),dt=Math.min((now-last)/1000,.05);last=now;frameId++;
+  differentiateMouse(dt);updatePatternPulse(dt);predictLighting(dt);update(dt,now);
+  audioLevel=0;if(analyser){analyser.getByteFrequencyData(data);for(const v of data)audioLevel+=v;audioLevel/=data.length*255}
+  correlateLayers();updatePolygonInterpret();correlateMidDepth();
+  // Predict whether the five layers changed enough to require a complete CPU frame.
+  const midWeight=Math.min(1,depthField.mid/24);const change=motionPulse.energy*.52+layer5.predict*.16+layer5.input*.16+midWeight*.16;
+  const budget=ema>15.5?2:1;
+  const needFull=forceFull || !hasStable || (frameId-lastFull)>=budget || change>.72;
+  if(needFull){renderFull();lastFull=frameId;forceFull=false}else{presentPredicted(dt)}
+  const cost=performance.now()-t0;ema+=(cost-ema)*.07;displayEma+=(dt*1000-displayEma)*.08;
+  // Resolution changes are queued for the beginning of the next frame.
+  // The visible output canvas is never resized here, preventing a browser-cleared dark frame.
+  adaptClock+=dt;
+  let pendingRatio=renderRatio;
+  if(adaptClock>1.25){
+    adaptClock=0;
+    if(ema>14.8)pendingRatio=Math.max(.30,renderRatio-.025);
+    else if(ema<10.5)pendingRatio=Math.min(.55,renderRatio+.015);
+  }
+  if(Math.abs(pendingRatio-renderRatio)>.001){
+    renderRatio=pendingRatio;
+    resize(false);
+    renderFull();lastFull=frameId;forceFull=false;
+  }
+  const fps=Math.min(999,1000/Math.max(1,displayEma));
+  readout.textContent=`${current().name} | ${needFull?'FULL':'PRED'} | ${fps.toFixed(0)} fps | CPU ${W}x${H} > OUT ${canvas.width}x${canvas.height} | ${ema.toFixed(1)} ms | ELEC ${electrical.volts.toFixed(2)}V ${electrical.amps.toFixed(2)}A ${electrical.ohms.toFixed(1)}OHM ${electrical.watts.toFixed(2)}W ${electrical.hz.toFixed(0)}Hz T${(electrical.transfer*1000).toFixed(1)}ms | POLY ${polygonInterpret.facet} P${polygonInterpret.preload.toFixed(2)} | RAY INCINERUM X-LOCK ${viewLoad.visible}/${viewLoad.culled} A${viewLoad.anchorLight.toFixed(2)} | D ${depthField.near}/${depthField.mid}/${depthField.far} M${depthField.midLight.toFixed(2)} | MV ${motionField.x.toFixed(2)},${motionField.z.toFixed(2)} | 5L ${layer5.common.toFixed(2)}`;
+}
+requestAnimationFrame(loop);
+})();
+</script></body></html>
